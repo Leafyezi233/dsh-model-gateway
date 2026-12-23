@@ -167,11 +167,14 @@ class RacingStore extends StatsStore {
   async load() { await new Promise((resolve) => setTimeout(resolve, 100)); return super.load() }
 }
 
+const DAY_TWO_AGO = localDateKey(Date.now() - 2 * 86_400_000)
+const DAY_ONE_AGO = localDateKey(Date.now() - 86_400_000)
+
 const HISTORY = {
   version: 1,
   days: {
-    '2026-09-21': { requests: 40, calls: 40, answered: 38, refused: 2, inputTokens: 1000, outputTokens: 2000, callsWithUsage: 38, hours: [], groups: {} },
-    '2026-09-22': { requests: 25, calls: 25, answered: 25, refused: 0, inputTokens: 800, outputTokens: 1600, callsWithUsage: 25, hours: [], groups: {} },
+    [DAY_TWO_AGO]: { requests: 40, calls: 40, answered: 38, refused: 2, inputTokens: 1000, outputTokens: 2000, callsWithUsage: 38, hours: [], groups: {} },
+    [DAY_ONE_AGO]: { requests: 25, calls: 25, answered: 25, refused: 0, inputTokens: 800, outputTokens: 1600, callsWithUsage: 25, hours: [], groups: {} },
   },
   candidates: { 'g\0p_m': { attempts: 65, answered: 63, refused: 2 } },
 }
@@ -190,8 +193,8 @@ await test('a dispose that races its own load flushes the loaded history, not an
     await store.dispose()
     await store.loaded
     const parsed = JSON.parse(readFileSync(file, 'utf8'))
-    assert.deepEqual(Object.keys(parsed.days).sort(), ['2026-09-21', '2026-09-22'], 'both September days survive')
-    assert.equal(parsed.days['2026-09-21'].requests, 40)
+    assert.deepEqual(Object.keys(parsed.days).sort(), [DAY_TWO_AGO, DAY_ONE_AGO], 'both history days survive')
+    assert.equal(parsed.days[DAY_TWO_AGO].requests, 40)
   } finally { cleanup() }
 })
 
@@ -203,7 +206,7 @@ await test('a record landing before load settles keeps the loaded history plus t
     await store.loaded
     const parsed = JSON.parse(readFileSync(file, 'utf8'))
     const keys = Object.keys(parsed.days).sort()
-    assert.deepEqual(keys, ['2026-09-21', '2026-09-22', localDateKey()], 'history is not displaced by today')
+    assert.deepEqual(keys, [DAY_TWO_AGO, DAY_ONE_AGO, localDateKey()], 'history is not displaced by today')
   } finally { cleanup() }
 })
 

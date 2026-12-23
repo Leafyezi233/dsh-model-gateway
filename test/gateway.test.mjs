@@ -406,10 +406,20 @@ await test('a tool result message becomes a user-role tool-result block', async 
   })
   const assistant = seen.messages.find((message) => message.role === 'assistant')
   assert.equal(assistant.content.find((block) => block.type === 'tool-call').name, 'bash')
-  const tool = seen.messages.find((message) => message.content.some((block) => block.type === 'tool-result'))
-  assert.equal(tool.role, 'user')
-  assert.equal(tool.content[0].toolCallId, 'call_1')
-  assert.equal(tool.content[0].content[0].text, 'output')
+  // DSH 0.3.0+ emits a native role:'tool' message with top-level toolCallId;
+  // pre-0.3.0 wrapped it in a role:'user' message with a tool-result block.
+  const tool = seen.messages.find(
+    (message) => message.role === 'tool' || message.content.some((block) => block.type === 'tool-result'),
+  )
+  assert.ok(tool, 'expected a tool-result message')
+  if (tool.role === 'tool') {
+    assert.equal(tool.toolCallId, 'call_1')
+    assert.equal(tool.content[0].text, 'output')
+  } else {
+    assert.equal(tool.role, 'user')
+    assert.equal(tool.content[0].toolCallId, 'call_1')
+    assert.equal(tool.content[0].content[0].text, 'output')
+  }
 })
 
 await test('an ambiguous bare model id is refused with guidance', async () => {
@@ -2316,4 +2326,389 @@ await test('resetStats wipes the scoreboard and persists the empty store', async
 })
 
 console.log(failures === 0 ? '\nAll gateway translation tests passed.' : `\n${failures} test(s) failed.`)
+
+// ---------------------------------------------------------------------------
+// Additional inbound protocols: Anthropic Messages (POST /v1/messages) and
+// OpenAI Responses (POST /v1/responses). Routing/failover are shared with the
+// OpenAI path; these assert translation and wire shape only.
+// ---------------------------------------------------------------------------
+
+/** Parse an Anthropic SSE body into [{event, data}] pairs. */
+function parseEvents(text) {
+  return text.split('\n\n').filter((block) => block.trim() !== '').map((block) => {
+    const lines = block.split('\n')
+    const event = lines.find((line) => line.startsWith('event: '))?.slice(7)
+    const data = lines.find((line) => line.startsWith('data: '))?.slice(6)
+    return { event, data: data === undefined ? undefined : JSON.parse(data) }
+  })
+}
+
+await test('POST /v1/messages (non-streaming) returns an Anthropic message', async () => {
+  const { ctx, routes } = makeCtx(textChunks)
+  mount(ctx, {})
+  await withServer(routes, async (base) => {
+    const res = await fetch(base + '/v1/messages', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'deepseek-v4.1-flash', max_tokens: 64, messages: [{ role: 'user', content: 'hi' }] }),
+    })
+    assert.equal(res.status, 200)
+    const body = await res.json()
+    assert.equal(body.type, 'message')
+    assert.equal(body.role, 'assistant')
+    assert.equal(body.stop_reason, 'end_turn')
+    const textBlock = body.content.find((block) => block.type === 'text')
+    assert.equal(textBlock.text, 'Hello, world')
+    // cache reads fold back into input_tokens: 10 uncached + 4 cached.
+    assert.equal(body.usage.input_tokens, 14)
+    assert.equal(body.usage.output_tokens, 3)
+    assert.match(body.id, /^msg_/)
+  })
+})
+
+await test('POST /v1/messages streaming emits Anthropic SSE events', async () => {
+  const { ctx, routes } = makeCtx(textChunks)
+  mount(ctx, {})
+  await withServer(routes, async (base) => {
+    const res = await fetch(base + '/v1/messages', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'deepseek-v4.1-flash', stream: true, max_tokens: 64, messages: [{ role: 'user', content: 'hi' }] }),
+    })
+    assert.equal(res.status, 200)
+    assert.match(res.headers.get('content-type'), /text\/event-stream/)
+    const events = parseEvents(await res.text())
+    assert.equal(events[0].event, 'message_start')
+    const deltas = events.filter((entry) => entry.event === 'content_block_delta' && entry.data.delta.type === 'text_delta')
+    assert.deepEqual(deltas.map((entry) => entry.data.delta.text), ['Hello', ', world'])
+    const md = events.find((entry) => entry.event === 'message_delta')
+    assert.equal(md.data.delta.stop_reason, 'end_turn')
+    assert.equal(md.data.usage.output_tokens, 3)
+    assert.equal(events.at(-1).event, 'message_stop')
+  })
+})
+
+await test('POST /v1/messages translates a tool turn and reports tool_use', async () => {
+  const chunks = [
+    { type: 'block-start', index: 0, blockType: 'tool-call' },
+    { type: 'tool-call-delta', index: 0, id: 'call_1', name: 'bash', argumentsDelta: '{"cmd":"ls"}' },
+    { type: 'usage', usage: { inputTokens: 5, outputTokens: 2, totalTokens: 7 } },
+    { type: 'finish', reason: { kind: 'tool-calls' } },
+  ]
+  const { ctx, routes } = makeCtx(chunks)
+  mount(ctx, {})
+  await withServer(routes, async (base) => {
+    const res = await fetch(base + '/v1/messages', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'deepseek-v4.1-flash',
+        max_tokens: 64,
+        system: 'be brief',
+        tools: [{ name: 'bash', description: 'run', input_schema: { type: 'object', properties: {} } }],
+        messages: [
+          { role: 'user', content: 'run ls' },
+          { role: 'assistant', content: [{ type: 'tool_use', id: 'call_1', name: 'bash', input: { cmd: 'ls' } }] },
+          { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'call_1', content: 'a.txt' }] },
+        ],
+      }),
+    })
+    assert.equal(res.status, 200)
+    const body = await res.json()
+    assert.equal(body.stop_reason, 'tool_use')
+    const toolBlock = body.content.find((block) => block.type === 'tool_use')
+    assert.equal(toolBlock.name, 'bash')
+    assert.deepEqual(toolBlock.input, { cmd: 'ls' })
+  })
+})
+
+await test('POST /v1/messages folds system, tools and tool_result into the DSH request', async () => {
+  const { ctx, routes, streamCalls } = makeCtx(textChunks)
+  mount(ctx, {})
+  await withServer(routes, async (base) => {
+    const res = await fetch(base + '/v1/messages', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'deepseek-v4.1-flash',
+        max_tokens: 32,
+        system: 'be terse',
+        tools: [{ name: 'bash', input_schema: { type: 'object' } }],
+        messages: [
+          { role: 'user', content: 'x' },
+          { role: 'assistant', content: [{ type: 'tool_use', id: 'call_9', name: 'bash', input: {} }] },
+          { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'call_9', content: 'ok' }] },
+        ],
+      }),
+    })
+    await res.text()
+    const options = streamCalls[0]
+    assert.equal(options.system, 'be terse')
+    assert.equal(options.maxTokens, 32)
+    assert.equal(options.tools[0].name, 'bash')
+    const roles = options.messages.map((message) => message.role)
+    const toolResult = options.messages[2]
+    if (toolResult.role === 'tool') {
+      assert.deepEqual(roles, ['user', 'assistant', 'tool'])
+      assert.equal(toolResult.toolCallId, 'call_9')
+    } else {
+      assert.deepEqual(roles, ['user', 'assistant', 'user'])
+      assert.equal(toolResult.content[0].type, 'tool-result')
+      assert.equal(toolResult.content[0].toolCallId, 'call_9')
+    }
+  })
+})
+
+await test('POST /v1/responses (non-streaming) returns a response object', async () => {
+  const { ctx, routes } = makeCtx(textChunks)
+  mount(ctx, {})
+  await withServer(routes, async (base) => {
+    const res = await fetch(base + '/v1/responses', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'deepseek-v4.1-flash', input: 'hi', max_output_tokens: 64 }),
+    })
+    assert.equal(res.status, 200)
+    const body = await res.json()
+    assert.equal(body.object, 'response')
+    assert.equal(body.status, 'completed')
+    assert.equal(body.output_text, 'Hello, world')
+    assert.match(body.id, /^resp_/)
+    const msg = body.output.find((item) => item.type === 'message')
+    assert.equal(msg.content[0].text, 'Hello, world')
+    assert.equal(body.usage.input_tokens, 14)
+    assert.equal(body.usage.output_tokens, 3)
+  })
+})
+
+await test('POST /v1/responses streaming emits Responses SSE events', async () => {
+  const { ctx, routes } = makeCtx(textChunks)
+  mount(ctx, {})
+  await withServer(routes, async (base) => {
+    const res = await fetch(base + '/v1/responses', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'deepseek-v4.1-flash', input: 'hi', stream: true, max_output_tokens: 64 }),
+    })
+    assert.equal(res.status, 200)
+    const events = parseEvents(await res.text())
+    assert.equal(events[0].event, 'response.created')
+    const deltas = events.filter((entry) => entry.event === 'response.output_text.delta')
+    assert.deepEqual(deltas.map((entry) => entry.data.delta), ['Hello', ', world'])
+    const completed = events.find((entry) => entry.event === 'response.completed')
+    assert.equal(completed.data.response.output_text, 'Hello, world')
+    assert.equal(completed.data.response.usage.output_tokens, 3)
+  })
+})
+
+await test('POST /v1/responses translates function_call_output and instructions', async () => {
+  const { ctx, routes, streamCalls } = makeCtx(textChunks)
+  mount(ctx, {})
+  await withServer(routes, async (base) => {
+    const res = await fetch(base + '/v1/responses', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'deepseek-v4.1-flash',
+        instructions: 'be terse',
+        max_output_tokens: 32,
+        input: [
+          { role: 'user', content: 'run ls' },
+          { type: 'function_call', call_id: 'call_2', name: 'bash', arguments: '{"cmd":"ls"}' },
+          { type: 'function_call_output', call_id: 'call_2', output: 'a.txt' },
+        ],
+      }),
+    })
+    await res.text()
+    const options = streamCalls[0]
+    assert.equal(options.system, 'be terse')
+    const roles = options.messages.map((message) => message.role)
+    const toolResult = options.messages[2]
+    assert.deepEqual(roles, ['user', 'assistant', toolResult.role === 'tool' ? 'tool' : 'user'])
+  })
+})
+
+await test('unknown route names the message and response endpoints', async () => {
+  const { ctx, routes } = makeCtx(textChunks)
+  mount(ctx, {})
+  await withServer(routes, async (base) => {
+    const res = await fetch(base + '/v1/nope')
+    assert.equal(res.status, 404)
+    const body = await res.json()
+    assert.match(body.error.message, /messages/)
+    assert.match(body.error.message, /responses/)
+  })
+})
+
+
+// ---------------------------------------------------------------------------
+// P0 fidelity: file/document blocks, thinking, error envelopes, replay metadata.
+// ---------------------------------------------------------------------------
+
+/** A minimal attachment service stub (records file bytes, fakes image refs). */
+function fakeAttachments() {
+  return {
+    saveFile: async (input) => ({ attachmentId: 'att_' + (input.name ?? 'file'), name: input.name ?? 'file', bytes: input.data.length }),
+    saveImage: async () => ({ attachmentId: 'img_1', mediaType: 'image/png', bytes: 1, width: 1, height: 1 }),
+  }
+}
+
+await test('P0: OpenAI chat file part becomes a DSH file block', async () => {
+  let seen
+  const { ctx, routes } = makeCtx(textChunks, { onStream: (options) => { seen = options } })
+  ctx.get = (key) => (key === 'attachments' ? fakeAttachments() : undefined)
+  mount(ctx, {})
+  await withServer(routes, async (base) => {
+    const res = await fetch(base + '/v1/chat/completions', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'deepseek-v4.1-flash',
+        messages: [{ role: 'user', content: [
+          { type: 'text', text: 'read this' },
+          { type: 'file', file: { filename: 'a.pdf', file_data: 'data:application/pdf;base64,aGVsbG8=' } },
+        ] }],
+      }),
+    })
+    assert.equal(res.status, 200)
+    await res.text()
+    const file = seen.messages[0].content.find((block) => block.type === 'file')
+    assert.ok(file, 'a file block reached the DSH request')
+    assert.equal(file.attachment.name, 'a.pdf')
+  })
+})
+
+await test('P0: Anthropic document (base64) becomes a DSH file block', async () => {
+  const { ctx, routes, streamCalls } = makeCtx(textChunks)
+  ctx.get = (key) => (key === 'attachments' ? fakeAttachments() : undefined)
+  mount(ctx, {})
+  await withServer(routes, async (base) => {
+    const res = await fetch(base + '/v1/messages', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'deepseek-v4.1-flash', max_tokens: 32,
+        messages: [{ role: 'user', content: [
+          { type: 'text', text: 'read' },
+          { type: 'document', title: 'd.pdf', source: { type: 'base64', media_type: 'application/pdf', data: 'aGVsbG8=' } },
+        ] }],
+      }),
+    })
+    assert.equal(res.status, 200)
+    await res.text()
+    const file = streamCalls[0].messages[0].content.find((block) => block.type === 'file')
+    assert.ok(file, 'a document became a file block')
+    assert.equal(file.attachment.name, 'd.pdf')
+  })
+})
+
+await test('P0: Responses input_file becomes a DSH file block', async () => {
+  const { ctx, routes, streamCalls } = makeCtx(textChunks)
+  ctx.get = (key) => (key === 'attachments' ? fakeAttachments() : undefined)
+  mount(ctx, {})
+  await withServer(routes, async (base) => {
+    const res = await fetch(base + '/v1/responses', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'deepseek-v4.1-flash', max_output_tokens: 32,
+        input: [{ role: 'user', content: [
+          { type: 'input_text', text: 'read' },
+          { type: 'input_file', filename: 'r.pdf', file_data: 'data:application/pdf;base64,aGVsbG8=' },
+        ] }],
+      }),
+    })
+    assert.equal(res.status, 200)
+    await res.text()
+    const file = streamCalls[0].messages[0].content.find((block) => block.type === 'file')
+    assert.ok(file, 'input_file became a file block')
+  })
+})
+
+await test('P0: file_id reference is refused, not silently dropped', async () => {
+  const { ctx, routes } = makeCtx(textChunks)
+  ctx.get = (key) => (key === 'attachments' ? fakeAttachments() : undefined)
+  mount(ctx, {})
+  await withServer(routes, async (base) => {
+    const res = await fetch(base + '/v1/chat/completions', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'deepseek-v4.1-flash', messages: [{ role: 'user', content: [{ type: 'file', file: { file_id: 'file-abc' } }] }] }),
+    })
+    assert.equal(res.status, 400)
+    const body = await res.json()
+    assert.equal(body.error.code, 'unsupported_content')
+  })
+})
+
+await test('P0: Anthropic thinking budget maps to a reasoning effort', async () => {
+  const { ctx, routes, streamCalls } = makeCtx(textChunks)
+  mount(ctx, {})
+  await withServer(routes, async (base) => {
+    await fetch(base + '/v1/messages', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'deepseek-v4.1-flash', max_tokens: 32, thinking: { type: 'enabled', budget_tokens: 4096 }, messages: [{ role: 'user', content: 'hi' }] }),
+    }).then((r) => r.text())
+    assert.equal(streamCalls[0].reasoningEffort, 'medium')
+  })
+})
+
+await test('P0: /v1/messages validation error uses the Anthropic error envelope', async () => {
+  const { ctx, routes } = makeCtx(textChunks)
+  mount(ctx, {})
+  await withServer(routes, async (base) => {
+    const res = await fetch(base + '/v1/messages', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'nope', max_tokens: 8, messages: [{ role: 'user', content: 'hi' }] }),
+    })
+    assert.equal(res.status, 404)
+    const body = await res.json()
+    assert.equal(body.type, 'error')
+    assert.equal(body.error.type, 'not_found_error')
+  })
+})
+
+await test('P0: /v1/messages bad JSON and wrong method keep the Anthropic envelope', async () => {
+  const { ctx, routes } = makeCtx(textChunks)
+  mount(ctx, {})
+  await withServer(routes, async (base) => {
+    const bad = await fetch(base + '/v1/messages', { method: 'POST', headers: { 'content-type': 'application/json' }, body: 'not json' })
+    assert.equal(bad.status, 400)
+    const badBody = await bad.json()
+    assert.equal(badBody.error.type, 'invalid_request_error')
+    const wrong = await fetch(base + '/v1/messages')
+    assert.equal(wrong.status, 405)
+    const wrongBody = await wrong.json()
+    assert.equal(wrongBody.type, 'error')
+  })
+})
+
+await test('P0: unsupported top-level fields are logged as dropped', async () => {
+  const { ctx, routes, warnings } = makeCtx(textChunks)
+  mount(ctx, {})
+  await withServer(routes, async (base) => {
+    await fetch(base + '/v1/messages', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'deepseek-v4.1-flash', max_tokens: 8, top_k: 5, messages: [{ role: 'user', content: 'hi' }] }),
+    }).then((r) => r.text())
+    assert.ok(warnings.some((w) => String(w).includes('ignored unsupported field')), 'a dropped-field warning was logged')
+  })
+})
+
+await test('P0: replayState system_fingerprint and upstream id surface on chat', async () => {
+  const chunks = [
+    { type: 'text-delta', index: 0, text: 'hi' },
+    { type: 'usage', usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } },
+    { type: 'finish', reason: { kind: 'stop' }, replayState: { response: { id: 'up_1', system_fingerprint: 'fp_x' } } },
+  ]
+  const { ctx, routes } = makeCtx(chunks)
+  mount(ctx, {})
+  await withServer(routes, async (base) => {
+    const res = await fetch(base + '/v1/chat/completions', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'deepseek-v4.1-flash', messages: [{ role: 'user', content: 'hi' }] }),
+    })
+    assert.equal(res.status, 200)
+    assert.equal(res.headers.get('x-upstream-request-id'), 'up_1')
+    const body = await res.json()
+    assert.equal(body.system_fingerprint, 'fp_x')
+  })
+})
+
 process.exit(failures === 0 ? 0 : 1)

@@ -21,16 +21,17 @@
 ![DSH 0.1.6-alpha.1+](https://img.shields.io/badge/DSH-0.1.6--alpha.1%2B-brightgreen.svg)
 ![DSH 0.1.7-alpha.1+](https://img.shields.io/badge/DSH-0.1.7--alpha.1%2B-brightgreen.svg)
 ![DSH 0.2.0-rc.1+](https://img.shields.io/badge/DSH-0.2.0--rc.1%2B-brightgreen.svg)
+![DSH 0.3.0-rc.1+](https://img.shields.io/badge/DSH-0.3.0--rc.1%2B-brightgreen.svg)
 
-> `0.1.2-rc.1`、`0.1.7-alpha.1+` 与 `0.2.0-rc.1+` 为本 fork 新增的支持范围，`0.1.2-rc.1` 需要下面三处修复；`0.1.1` 及更早不在声明范围内。`0.2.0` 上的设置页图标做了跨版本回退，0.1.5–0.2.0 均可正常渲染
+> `0.1.2-rc.1`、`0.1.7-alpha.1+`、`0.2.0-rc.1+` 与 `0.3.0-rc.1+` 为本 fork 新增的支持范围，`0.1.2-rc.1` 需要下面三处修复；`0.1.1` 及更早不在声明范围内。`0.2.0` 上的设置页图标做了跨版本回退，0.1.5–0.3.0 均可正常渲染。
 
 本仓库的 `package.json` 声明：
 
 ```json
-"engines": { "dsh": "0.1.2-rc.1 || ^0.1.5-rc.2 || ^0.1.6-alpha.1 || ^0.1.7-alpha.1 || ^0.2.0-rc.1" }
+"engines": { "dsh": "0.1.2-rc.1 || ^0.1.5-rc.2 || ^0.1.6-alpha.1 || ^0.1.7-alpha.1 || ^0.2.0-rc.1 || ^0.3.0-rc.1" }
 ```
 
-六个 `@deepseek-ai/*` peer 依赖同样带上这五段范围。
+六个 `@deepseek-ai/*` peer 依赖同样带上这六段范围。
 
 ### 0.1.2-rc.1 上必须的三处修复
 
@@ -107,11 +108,36 @@ curl http://127.0.0.1:3080/v1/chat/completions \
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | `GET` | `/v1/models` | 列出所有已注册 provider 的模型，以及你的模型分组 |
-| `POST` | `/v1/chat/completions` | 对话，支持 `stream: true` |
+| `POST` | `/v1/chat/completions` | 对话（OpenAI Chat Completions 协议），支持 `stream: true` |
+| `POST` | `/v1/messages` | 对话（Anthropic Messages 协议），支持 `stream: true` |
+| `POST` | `/v1/responses` | 对话（OpenAI Responses 协议），支持 `stream: true` |
 
 请求体与 OpenAI Chat Completions 一致：`model`、`messages`、`stream`、`tools`、`tool_choice`、`temperature`、`max_tokens`、`stop`、`reasoning_effort`。支持 `role: "tool"` 的工具结果回传、assistant 的 `tool_calls` 回放、以及 `image_url` 图片输入（data URL 或远程 URL）。
 
 流式响应是标准 SSE，以 `data: [DONE]` 结束。
+
+### 其他协议（Anthropic Messages / OpenAI Responses）
+
+除了默认的 OpenAI Chat Completions，网关还接受另外两种入站协议，便于直接接入原生使用它们的客户端（例如 Anthropic SDK、以及 OpenAI 的 Responses API 客户端）：
+
+- **`POST /v1/messages`** — Anthropic Messages 协议。请求体用 `messages / system / max_tokens / tools(input_schema) / stop_sequences / temperature`；`stream: true` 时返回 Anthropic 的 SSE 事件流（`message_start` → `content_block_delta` → `message_delta` → `message_stop`）。工具调用以 `tool_use` 内容块返回，`stop_reason` 为 `tool_use`；`tool_result` 内容块按工具结果回传。用法示例：
+
+  ```python
+  import anthropic
+  client = anthropic.Anthropic(base_url="http://127.0.0.1:3080", api_key="sk-dshgw-...")
+  msg = client.messages.create(
+      model="codebuddy_deepseek-v4.1-flash",
+      max_tokens=512,
+      messages=[{"role": "user", "content": "你好"}],
+  )
+  print(msg.content[0].text)
+  ```
+
+- **`POST /v1/responses`** — OpenAI Responses 协议。请求体用 `input`（字符串或 item 列表）/ `instructions` / `max_output_tokens` / `tools(function)` / `temperature` / `reasoning.effort`；`stream: true` 时返回 Responses 的 SSE 事件流（`response.created` → `response.output_text.delta` → `response.completed`）。`function_call` 与 `function_call_output` item 分别作为工具调用和工具结果回传。
+
+三种协议共用同一套路由、模型分组调度、故障转移与用量统计——`model` 一样可以写 `provider_model` 命名或分组名。响应里的 `usage` 在三种格式间只是字段名不同，口径一致（缓存读取折回 input）。
+
+**保真度（P0）**：除图片外现在还支持**文件/文档输入**——OpenAI `file`（`file_data` data URL）、Anthropic `document`（base64 或 url，`text` 源转成文本）、Responses `input_file`，都会存成 DSH 文件块交给模型；`file_id` 这类引用式暂不支持，会**明确报错**而不是静默丢弃。Anthropic 的 `thinking.budget_tokens` 会映射到相应推理强度。响应侧会尽量透出上游原生 `system_fingerprint` 与请求 id（`x-upstream-request-id`）。请求里出现三种协议都不认识的字段时，会**记一条警告日志列出被丢弃的字段名**，便于排查。
 
 ## 模型分组
 

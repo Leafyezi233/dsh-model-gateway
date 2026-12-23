@@ -1,5 +1,5 @@
 /**
- * Tests for group nesting (the `kind` field and the three recursion paths).
+ * Tests for group nesting (kind + three recursion paths) and usage recording
  *
  * A group graph can recurse along three independent routes, and they share no
  * carrier, so each needs its own guard and its own case here:
@@ -15,7 +15,7 @@
  * are the ones that need the real route handler and the real adapter.
  */
 import assert from 'node:assert/strict'
-import { mkdtempSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -108,6 +108,7 @@ function makeCtx({ streamFor, registerAdapter = true } = {}) {
           yield { type: 'block-start', index: 0, blockType: 'text' }
           yield { type: 'text-delta', index: 0, text: 'hello' }
           yield { type: 'block-end', index: 0, block: { type: 'text', text: 'hello' } }
+          yield { type: 'usage', usage: { inputTokens: 100, outputTokens: 20, totalTokens: 120 } }
           yield { type: 'finish', reason: { kind: 'stop' } }
         })()
       },
@@ -126,6 +127,12 @@ function mount(harness, config = {}) {
     groupsFile: join(dir, `g${seq++}.json`),
     ...config,
   })
+}
+
+/** Read the stats document the store wrote (after a flush wait). */
+async function readStatsAfterFlush(config) {
+  await new Promise((resolve) => setTimeout(resolve, 2600))
+  return JSON.parse(readFileSync(config.statsFile, 'utf8'))
 }
 
 /** A groups file written by hand, so a cycle can exist despite save-time checks. */
@@ -516,6 +523,43 @@ await test('a non-cycle guard error is not swallowed into group_empty', async ()
     const answer = await ask(base, 'cyc-a')
     assert.notEqual(answer.code, 'group_empty', 'the guard reason must outrank a generic empty group')
     assert.equal(answer.code, 'group_cycle')
+  })
+})
+
+// ---------------------------------------------------- outer usage reproduction
+
+await test('REPRO: composite outer layer records inner usage in the stats store', async () => {
+  const h = makeCtx()
+  const config = { statsFile: join(dir, `s${seq++}.json`) }
+  mount(h, config)
+  await withServer(h.routes, async (base) => {
+    assert.equal((await createGroup(h.settingsRoutes, 'inner', ['codebuddy_glm-5.2'])).ok, true)
+    assert.equal((await createGroup(h.settingsRoutes, 'outer', ['dsh-model-gateway_inner'], { kind: 'composite' })).ok, true)
+    const answer = await ask(base, 'outer')
+    assert.equal(answer.status, 200, 'the call itself succeeds')
+    const doc = await readStatsAfterFlush(config)
+    const day = Object.values(doc.days)[0]
+    for (const [name, row] of Object.entries(day.groups)) {
+      console.log(`   ${name}: in=${row.inputTokens} out=${row.outputTokens} cwu=${row.callsWithUsage}`)
+    }
+    console.log('   candidates:', JSON.stringify(Object.keys(doc.candidates)))
+    assert.equal(day.groups.inner?.inputTokens, 100, 'INNER layer tokens recorded')
+    assert.equal(day.groups.outer?.inputTokens, 100, 'OUTER layer tokens recorded')
+  })
+})
+
+await test('REPRO: plain group records usage in the stats store', async () => {
+  const h = makeCtx()
+  const config = { statsFile: join(dir, `s${seq++}.json`) }
+  mount(h, config)
+  await withServer(h.routes, async (base) => {
+    assert.equal((await createGroup(h.settingsRoutes, 'g', ['codebuddy_glm-5.2'])).ok, true)
+    const answer = await ask(base, 'g')
+    assert.equal(answer.status, 200)
+    const doc = await readStatsAfterFlush(config)
+    const day = Object.values(doc.days)[0]
+    console.log(`   g: in=${day.groups.g?.inputTokens} cwu=${day.groups.g?.callsWithUsage}`)
+    assert.equal(day.groups.g.inputTokens, 100, 'plain group tokens recorded')
   })
 })
 
