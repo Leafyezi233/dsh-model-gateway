@@ -563,6 +563,40 @@ await test('REPRO: plain group records usage in the stats store', async () => {
   })
 })
 
+await test('Issue #2: composite group honors explicitEmptyTools on /v1 without affecting native DSH calls', async () => {
+  const leafCalls = []
+  const h = makeCtx({
+    streamFor: (options) => {
+      if (options?.provider === 'dsh-model-gateway') return undefined
+      leafCalls.push({ provider: options.provider, model: options.model, tools: options.tools })
+      return (async function* () {
+        yield { type: 'text-delta', index: 0, text: 'ok' }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      })()
+    },
+  })
+  mount(h, { explicitEmptyTools: ['codebuddy'] })
+  await withServer(h.routes, async (base) => {
+    assert.equal((await createGroup(h.settingsRoutes, 'inner', ['codebuddy_glm-5.2'])).ok, true)
+    assert.equal((await createGroup(h.settingsRoutes, 'outer', ['dsh-model-gateway_inner'], { kind: 'composite' })).ok, true)
+
+    // HTTP /v1 request through outer -> inner -> codebuddy gets tools: []
+    const answer = await ask(base, 'outer')
+    assert.equal(answer.status, 200)
+    assert.deepEqual(leafCalls.at(-1).tools, [], 'HTTP /v1 through composite group injects tools: [] on matching leaf provider')
+
+    // Native DSH stream call to the same composite group keeps tools: undefined
+    for await (const _chunk of h.ctx.llm.stream({
+      provider: 'dsh-model-gateway',
+      model: 'outer',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+    })) {
+      // drain
+    }
+    assert.equal(leafCalls.at(-1).tools, undefined, 'native DSH call to composite group preserves tools: undefined')
+  })
+})
+
 if (failures > 0) {
   console.log(`\n${failures} failing`)
   process.exitCode = 1

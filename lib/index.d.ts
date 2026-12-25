@@ -63,6 +63,12 @@ export interface GatewayConfig {
   statsFile?: string
   /** Days of per-day statistics retained. @default 90 */
   statsRetentionDays?: number
+  /**
+   * Send `tools: []` instead of omitting `tools` when a `/v1` request carries no tools.
+   * Accepts `true` for all providers or a list of provider ids (e.g. `['dsh-agy-link']`).
+   * @default false
+   */
+  explicitEmptyTools?: boolean | string[]
 }
 
 /**

@@ -2711,4 +2711,157 @@ await test('P0: replayState system_fingerprint and upstream id surface on chat',
   })
 })
 
+
+await test('Issue #2: block-end tool-call chunks accumulate on non-streaming chat', async () => {
+  const chunks = [
+    { type: 'block-start', index: 0, blockType: 'tool-call' },
+    { type: 'block-end', index: 0, block: { type: 'tool-call', id: 'call_be_1', name: 'agy_tool', arguments: { cmd: 'ls' } } },
+    { type: 'usage', usage: { inputTokens: 3, outputTokens: 2, totalTokens: 5 } },
+    { type: 'finish', reason: { kind: 'tool-calls' } },
+  ]
+  const { ctx, routes } = makeCtx(chunks)
+  mount(ctx, {})
+  await withServer(routes, async (base) => {
+    const res = await fetch(base + '/v1/chat/completions', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'deepseek-v4.1-flash', messages: [{ role: 'user', content: 'hi' }] }),
+    })
+    assert.equal(res.status, 200)
+    const body = await res.json()
+    assert.equal(body.choices[0].finish_reason, 'tool_calls')
+    assert.equal(body.choices[0].message.tool_calls.length, 1)
+    assert.equal(body.choices[0].message.tool_calls[0].id, 'call_be_1')
+    assert.equal(body.choices[0].message.tool_calls[0].function.name, 'agy_tool')
+    assert.equal(body.choices[0].message.tool_calls[0].function.arguments, '{"cmd":"ls"}')
+  })
+})
+
+await test('Issue #2: block-end tool-call chunks stream on chat, messages, and responses without duplicating deltas', async () => {
+  const chunks = [
+    { type: 'tool-call-delta', index: 0, id: 'call_delta_0', name: 'read_file', argumentsDelta: '{"path":"a"}' },
+    { type: 'block-end', index: 0, block: { type: 'tool-call', id: 'call_delta_0', name: 'read_file', arguments: '{"path":"a"}' } },
+    { type: 'block-end', index: 1, block: { type: 'tool-call', id: 'call_be_1', name: 'run_cmd', arguments: '{"cmd":"pwd"}' } },
+    { type: 'finish', reason: { kind: 'tool-calls' } },
+  ]
+  const { ctx, routes } = makeCtx(chunks)
+  mount(ctx, {})
+  await withServer(routes, async (base) => {
+    const chatSse = await fetch(base + '/v1/chat/completions', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'deepseek-v4.1-flash', stream: true, messages: [{ role: 'user', content: 'hi' }] }),
+    }).then((r) => r.text())
+    assert.equal((chatSse.match(/call_delta_0/g) ?? []).length, 1, 'delta tool-call not duplicated by block-end')
+    assert.ok(chatSse.includes('call_be_1') && chatSse.includes('run_cmd'), 'block-end-only tool-call emitted on chat SSE')
+
+    const msgSse = await fetch(base + '/v1/messages', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'deepseek-v4.1-flash', max_tokens: 16, stream: true, messages: [{ role: 'user', content: 'hi' }] }),
+    }).then((r) => r.text())
+    assert.equal((msgSse.match(/call_delta_0/g) ?? []).length, 1, 'delta tool_use not duplicated on messages SSE')
+    assert.ok(msgSse.includes('call_be_1') && msgSse.includes('run_cmd'), 'block-end-only tool_use emitted on messages SSE')
+
+    const respSse = await fetch(base + '/v1/responses', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'deepseek-v4.1-flash', stream: true, input: 'hi' }),
+    }).then((r) => r.text())
+    assert.ok(respSse.includes('call_be_1') && respSse.includes('run_cmd'), 'block-end-only function_call emitted on responses SSE')
+  })
+})
+
+await test('Issue #2: explicit tools: [] is preserved across all three /v1 protocols while omitted tools stays undefined by default', async () => {
+  const seen = []
+  const { ctx, routes } = makeCtx(textChunks)
+  const origStream = ctx.llm.stream
+  ctx.llm.stream = (options) => { seen.push(options); return origStream(options) }
+  mount(ctx, {})
+  await withServer(routes, async (base) => {
+    await fetch(base + '/v1/chat/completions', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'deepseek-v4.1-flash', messages: [{ role: 'user', content: 'hi' }] }),
+    }).then((r) => r.text())
+    assert.equal(seen.at(-1).tools, undefined, 'omitted tools stays undefined by default')
+
+    await fetch(base + '/v1/chat/completions', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'deepseek-v4.1-flash', tools: [], messages: [{ role: 'user', content: 'hi' }] }),
+    }).then((r) => r.text())
+    assert.deepEqual(seen.at(-1).tools, [], 'chat preserves explicit tools: []')
+
+    await fetch(base + '/v1/messages', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'deepseek-v4.1-flash', max_tokens: 16, tools: [], messages: [{ role: 'user', content: 'hi' }] }),
+    }).then((r) => r.text())
+    assert.deepEqual(seen.at(-1).tools, [], 'messages preserves explicit tools: []')
+
+    await fetch(base + '/v1/responses', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'deepseek-v4.1-flash', tools: [], input: 'hi' }),
+    }).then((r) => r.text())
+    assert.deepEqual(seen.at(-1).tools, [], 'responses preserves explicit tools: []')
+  })
+})
+
+await test('Issue #2: explicitEmptyTools injects tools: [] only for matching providers (boolean or allowlist)', async () => {
+  const seen = []
+  const { ctx, routes } = makeCtx(textChunks)
+  const origStream = ctx.llm.stream
+  ctx.llm.stream = (options) => { seen.push(options); return origStream(options) }
+  mount(ctx, { explicitEmptyTools: ['codebuddy'] })
+  await withServer(routes, async (base) => {
+    await fetch(base + '/v1/chat/completions', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'codebuddy_deepseek-v4.1-flash', messages: [{ role: 'user', content: 'hi' }] }),
+    }).then((r) => r.text())
+    assert.deepEqual(seen.at(-1).tools, [], 'allowlisted provider receives tools: []')
+  })
+
+  const seen2 = []
+  const { ctx: ctx2, routes: routes2 } = makeCtx(textChunks)
+  const origStream2 = ctx2.llm.stream
+  ctx2.llm.stream = (options) => { seen2.push(options); return origStream2(options) }
+  mount(ctx2, { explicitEmptyTools: ['other-agent'] })
+  await withServer(routes2, async (base) => {
+    await fetch(base + '/v1/chat/completions', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'codebuddy_deepseek-v4.1-flash', messages: [{ role: 'user', content: 'hi' }] }),
+    }).then((r) => r.text())
+    assert.equal(seen2.at(-1).tools, undefined, 'non-matching provider still gets tools: undefined')
+  })
+})
+
+await test('Issue #2: accumulate preserves real call_* id from tool-call-delta and streamMessages handles same-index text + block-end tool-call', async () => {
+  const chunks = [
+    { type: 'text-delta', index: 0, text: 'checking...' },
+    { type: 'tool-call-delta', index: 0, id: 'call_real_abc', name: 'read_file', argumentsDelta: '{"p":1}' },
+    { type: 'block-end', index: 0, block: { type: 'tool-call', id: 'call_other_xyz', name: 'read_file', arguments: '{"p":1}' } },
+    { type: 'finish', reason: { kind: 'tool-calls' } },
+  ]
+  const { ctx, routes } = makeCtx(chunks)
+  mount(ctx, {})
+  await withServer(routes, async (base) => {
+    const res = await fetch(base + '/v1/chat/completions', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'deepseek-v4.1-flash', messages: [{ role: 'user', content: 'hi' }] }),
+    })
+    const body = await res.json()
+    assert.equal(body.choices[0].message.tool_calls[0].id, 'call_real_abc', 'real call_* id must not be overwritten by block-end')
+    assert.equal('syntheticId' in body.choices[0].message.tool_calls[0], false, 'no internal syntheticId field leaked')
+  })
+
+  const reuseChunks = [
+    { type: 'text-delta', index: 0, text: 'hello' },
+    { type: 'block-end', index: 0, block: { type: 'tool-call', id: 'toolu_same_idx', name: 'lookup', arguments: { q: 'x' } } },
+    { type: 'finish', reason: { kind: 'tool-calls' } },
+  ]
+  const { ctx: ctx2, routes: routes2 } = makeCtx(reuseChunks)
+  mount(ctx2, {})
+  await withServer(routes2, async (base) => {
+    const msgSse = await fetch(base + '/v1/messages', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'deepseek-v4.1-flash', max_tokens: 16, stream: true, messages: [{ role: 'user', content: 'hi' }] }),
+    }).then((r) => r.text())
+    assert.ok(msgSse.includes('toolu_same_idx') && msgSse.includes('lookup'), 'same-index text-delta must not suppress block-end tool_use on /v1/messages')
+  })
+})
+
 process.exit(failures === 0 ? 0 : 1)
